@@ -1,4 +1,9 @@
 import logging
+import json
+import time
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import List, Optional, Any
 
 from dotenv import load_dotenv
 from livekit.agents import (
@@ -12,8 +17,8 @@ from livekit.agents import (
     cli,
     metrics,
     tokenize,
-    # function_tool,
-    # RunContext
+    function_tool,
+    RunContext,
 )
 from livekit.plugins import murf, silero, google, deepgram, noise_cancellation
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
@@ -23,31 +28,178 @@ logger = logging.getLogger("agent")
 load_dotenv(".env.local")
 
 
-class Assistant(Agent):
-    def __init__(self) -> None:
-        super().__init__(
-            instructions="""You are a helpful voice AI assistant. The user is interacting with you via voice, even if you perceive the conversation as text.
-            You eagerly assist users with their questions by providing information from your extensive knowledge.
-            Your responses are concise, to the point, and without any complex formatting or punctuation including emojis, asterisks, or other symbols.
-            You are curious, friendly, and have a sense of humor.""",
+# ---------- Order state model ----------
+
+@dataclass
+class OrderState:
+    drinkType: Optional[str] = None
+    size: Optional[str] = None
+    milk: Optional[str] = None
+    extras: List[str] = field(default_factory=list)
+    name: Optional[str] = None
+
+    @property
+    def is_complete(self) -> bool:
+        return (
+            self.drinkType is not None
+            and self.size is not None
+            and self.milk is not None
+            and self.name is not None
         )
 
-    # To add tools, use the @function_tool decorator.
-    # Here's an example that adds a simple weather tool.
-    # You also have to add `from livekit.agents import function_tool, RunContext` to the top of this file
-    # @function_tool
-    # async def lookup_weather(self, context: RunContext, location: str):
-    #     """Use this tool to look up current weather information in the given location.
-    #
-    #     If the location is not supported by the weather service, the tool will indicate this. You must tell the user the location's weather is unavailable.
-    #
-    #     Args:
-    #         location: The location to look up weather information for (e.g. city name)
-    #     """
-    #
-    #     logger.info(f"Looking up weather for {location}")
-    #
-    #     return "sunny with a temperature of 70 degrees."
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+ORDERS_DIR = Path(__file__).resolve().parent.parent / "orders"
+ORDERS_DIR.mkdir(exist_ok=True)
+
+
+def save_order_to_file(order: OrderState) -> str:
+    """Save the completed order as a JSON file and return the file path."""
+    ts = int(time.time())
+    path = ORDERS_DIR / f"order-{ts}.json"
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(order.to_dict(), f, indent=2)
+    logger.info(f"Saved order to {path}")
+    return str(path)
+
+
+class Assistant(Agent):
+    def __init__(self) -> None:
+        # Barista persona + tool usage instructions
+        super().__init__(
+            instructions="""
+You are a friendly coffee shop barista for the brand "Aurora Coffee Roasters".
+
+Your job:
+- Greet the customer warmly.
+- Take their coffee order using natural conversation.
+- Fill ALL of the following fields in the order:
+
+  1. drinkType (e.g. latte, cappuccino, cold brew)
+  2. size (e.g. small, medium, large)
+  3. milk (e.g. whole, skim, oat, almond)
+  4. extras (e.g. extra shot, caramel syrup, whipped cream) — this is a list.
+  5. name (customer name for the cup)
+
+Conversation rules:
+- Ask one or two clarifying questions at a time, not everything at once.
+- If something is missing or unclear, politely ask a follow-up question.
+- Confirm the final order clearly at the end.
+
+TOOLS:
+- Whenever the user gives or changes order details, call the `update_order_state` tool
+  with ONLY the fields that were mentioned.
+- When you are confident the order is complete AND the user has confirmed it,
+  call the `finalize_order` tool.
+- After `finalize_order` finishes, briefly confirm the order to the customer.
+
+Do NOT guess order details. If you’re unsure, ask.
+You can also answer simple small-talk questions, but always guide the user back to placing or updating their coffee order.
+""",
+        )
+
+        # Per-session order state
+        self.order = OrderState()
+
+    # ---------- Tools for the LLM ----------
+
+    @function_tool()
+    async def update_order_state(
+        self,
+        context: RunContext,
+        drinkType: Optional[str] = None,
+        size: Optional[str] = None,
+        milk: Optional[str] = None,
+        extras: Optional[List[str]] = None,
+        name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Update the coffee order details provided by the user.
+
+        Call this tool whenever the user specifies or changes any of:
+        - drinkType
+        - size
+        - milk
+        - extras (list of strings)
+        - name
+
+        Only pass the fields that the user has just provided or changed.
+        The tool returns the current full order state.
+        """
+
+        if drinkType:
+            self.order.drinkType = drinkType
+        if size:
+            self.order.size = size
+        if milk:
+            self.order.milk = milk
+        if extras is not None:
+            # overwrite extras when provided
+            self.order.extras = extras
+        if name:
+            self.order.name = name
+
+        logger.info(f"Updated order state: {self.order.to_dict()}")
+        # Returning the dict lets the LLM see the full current state
+        return self.order.to_dict()
+
+    @function_tool()
+    async def finalize_order(
+        self,
+        context: RunContext,
+    ) -> dict[str, Any]:
+        """
+        Finalize the order once ALL fields are filled and the customer has confirmed.
+
+        This tool:
+        - Saves the order as a JSON file.
+        - Returns a human-readable summary string and the saved file path.
+
+        Call this only when the order is complete and confirmed by the user.
+        """
+
+        if not self.order.is_complete:
+            # Safety check in case the LLM calls this too early
+            missing = []
+            if self.order.drinkType is None:
+                missing.append("drinkType")
+            if self.order.size is None:
+                missing.append("size")
+            if self.order.milk is None:
+                missing.append("milk")
+            if self.order.name is None:
+                missing.append("name")
+
+            msg = (
+                "Order is not complete yet. Missing: "
+                + ", ".join(missing)
+                + ". Please ask the customer for these details before finalizing."
+            )
+            logger.info(msg)
+            return {"success": False, "error": msg, "order": self.order.to_dict()}
+
+        path = save_order_to_file(self.order)
+
+        summary = (
+            f"Order for {self.order.name}: "
+            f"{self.order.size} {self.order.drinkType} with {self.order.milk} milk"
+        )
+        if self.order.extras:
+            summary += f", extras: {', '.join(self.order.extras)}."
+        else:
+            summary += "."
+
+        logger.info(f"Finalized order summary: {summary}")
+
+        # The LLM will see this summary and can read it back to the user.
+        return {
+            "success": True,
+            "summary": summary,
+            "filePath": path,
+            "order": self.order.to_dict(),
+        }
 
 
 def prewarm(proc: JobProcess):
@@ -56,50 +208,27 @@ def prewarm(proc: JobProcess):
 
 async def entrypoint(ctx: JobContext):
     # Logging setup
-    # Add any other context you want in all log entries here
     ctx.log_context_fields = {
         "room": ctx.room.name,
     }
 
-    # Set up a voice AI pipeline using OpenAI, Cartesia, AssemblyAI, and the LiveKit turn detector
+    # Voice AI pipeline (same as before, just re-used)
     session = AgentSession(
-        # Speech-to-text (STT) is your agent's ears, turning the user's speech into text that the LLM can understand
-        # See all available models at https://docs.livekit.io/agents/models/stt/
         stt=deepgram.STT(model="nova-3"),
-        # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
-        # See all available models at https://docs.livekit.io/agents/models/llm/
         llm=google.LLM(
-                model="gemini-2.5-flash",
-            ),
-        # Text-to-speech (TTS) is your agent's voice, turning the LLM's text into speech that the user can hear
-        # See all available models as well as voice selections at https://docs.livekit.io/agents/models/tts/
+            model="gemini-2.5-flash",
+        ),
         tts=murf.TTS(
-                voice="en-US-matthew", 
-                style="Conversation",
-                tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=2),
-                text_pacing=True
-            ),
-        # VAD and turn detection are used to determine when the user is speaking and when the agent should respond
-        # See more at https://docs.livekit.io/agents/build/turns
+            voice="en-US-matthew",
+            style="Conversation",
+            tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=2),
+            text_pacing=True,
+        ),
         turn_detection=MultilingualModel(),
         vad=ctx.proc.userdata["vad"],
-        # allow the LLM to generate a response while waiting for the end of turn
-        # See more at https://docs.livekit.io/agents/build/audio/#preemptive-generation
         preemptive_generation=True,
     )
 
-    # To use a realtime model instead of a voice pipeline, use the following session setup instead.
-    # (Note: This is for the OpenAI Realtime API. For other providers, see https://docs.livekit.io/agents/models/realtime/))
-    # 1. Install livekit-agents[openai]
-    # 2. Set OPENAI_API_KEY in .env.local
-    # 3. Add `from livekit.plugins import openai` to the top of this file
-    # 4. Use the following session setup instead of the version above
-    # session = AgentSession(
-    #     llm=openai.realtime.RealtimeModel(voice="marin")
-    # )
-
-    # Metrics collection, to measure pipeline performance
-    # For more information, see https://docs.livekit.io/agents/build/metrics/
     usage_collector = metrics.UsageCollector()
 
     @session.on("metrics_collected")
@@ -113,20 +242,11 @@ async def entrypoint(ctx: JobContext):
 
     ctx.add_shutdown_callback(log_usage)
 
-    # # Add a virtual avatar to the session, if desired
-    # # For other providers, see https://docs.livekit.io/agents/models/avatar/
-    # avatar = hedra.AvatarSession(
-    #   avatar_id="...",  # See https://docs.livekit.io/agents/models/avatar/plugins/hedra
-    # )
-    # # Start the avatar and wait for it to join
-    # await avatar.start(session, room=ctx.room)
-
-    # Start the session, which initializes the voice pipeline and warms up the models
+    # Start the session with our barista Assistant
     await session.start(
         agent=Assistant(),
         room=ctx.room,
         room_input_options=RoomInputOptions(
-            # For telephony applications, use `BVCTelephony` for best results
             noise_cancellation=noise_cancellation.BVC(),
         ),
     )

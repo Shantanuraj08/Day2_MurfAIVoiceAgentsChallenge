@@ -147,7 +147,7 @@ This will start:
 
 ```bash
 # Terminal 1 - LiveKit Server
-livekit-server --dev
+.\livekit-server.exe --dev
 
 # Terminal 2 - Backend Agent
 cd backend
