@@ -51,18 +51,42 @@ class OrderState:
         return asdict(self)
 
 
+# ---------- Orders storage (single JSON file) ----------
+
 ORDERS_DIR = Path(__file__).resolve().parent.parent / "orders"
+ORDERS_FILE = ORDERS_DIR / "orders.json"
 ORDERS_DIR.mkdir(exist_ok=True)
 
 
 def save_order_to_file(order: OrderState) -> str:
-    """Save the completed order as a JSON file and return the file path."""
-    ts = int(time.time())
-    path = ORDERS_DIR / f"order-{ts}.json"
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(order.to_dict(), f, indent=2)
-    logger.info(f"Saved order to {path}")
-    return str(path)
+    """
+    Append the completed order to a single orders.json file
+    and return the file path.
+    """
+    # Load existing orders (if any)
+    if ORDERS_FILE.exists():
+        try:
+            with ORDERS_FILE.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                data = []
+        except Exception:
+            data = []
+    else:
+        data = []
+
+    # New order entry with timestamp
+    order_entry = order.to_dict()
+    order_entry["timestamp"] = int(time.time())
+
+    data.append(order_entry)
+
+    # Write back the whole list
+    with ORDERS_FILE.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+    logger.info(f"Saved order to {ORDERS_FILE}")
+    return str(ORDERS_FILE)
 
 
 class Assistant(Agent):
@@ -154,7 +178,7 @@ You can also answer simple small-talk questions, but always guide the user back 
         Finalize the order once ALL fields are filled and the customer has confirmed.
 
         This tool:
-        - Saves the order as a JSON file.
+        - Saves the order to orders.json (single file, append as a list).
         - Returns a human-readable summary string and the saved file path.
 
         Call this only when the order is complete and confirmed by the user.
@@ -204,6 +228,15 @@ You can also answer simple small-talk questions, but always guide the user back 
 
 def prewarm(proc: JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
+
+    # Reset orders.json on each backend start
+    try:
+        ORDERS_DIR.mkdir(exist_ok=True)
+        with ORDERS_FILE.open("w", encoding="utf-8") as f:
+            json.dump([], f, indent=2)
+        logger.info(f"Reset orders file at {ORDERS_FILE}")
+    except Exception as e:
+        logger.error(f"Failed to reset orders file: {e}")
 
 
 async def entrypoint(ctx: JobContext):
